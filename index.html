@@ -1418,6 +1418,7 @@
       </div><!-- /asistencia-group -->
 
       <button class="submit-btn" id="submitBtn" onclick="submitRSVP()"><span>Confirmar asistencia</span></button>
+      <p id="submitError" style="display:none;margin-top:1rem;font-family:'Cormorant Garamond',serif;font-size:1.05rem;line-height:1.6;color:#e8b4a0"></p>
     </div>
 
     <div class="success-message" id="successMsg">
@@ -1860,11 +1861,11 @@ document.addEventListener('DOMContentLoaded', () => {
 let allGuests = []; // cache de invitados para búsqueda parcial
 
 function onPhoneInput() {
-  const val = document.getElementById('telefono').value.trim().toLowerCase();
+  const val = normName(document.getElementById('telefono').value);
   const box = document.getElementById('phoneSuggestions');
   if (!val || val.length < 2) { box.style.display = 'none'; return; }
 
-  const matches = allGuests.filter(g => g.nombre.toLowerCase().includes(val));
+  const matches = allGuests.filter(g => normName(g.nombre).includes(val));
   if (matches.length === 0) { box.style.display = 'none'; return; }
 
   box.style.display = 'block';
@@ -1884,16 +1885,55 @@ function selectGuest(tel, nombre, tieneMasUno) {
   showLookupResult(nombre, { nombre, tieneMasUno });
 }
 
-function lookupGuest() {
+// Compara nombres sin importar tildes, mayúsculas ni espacios de más:
+// "García", "garcia" y "GARCÍA " cuentan igual.
+function normName(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
+// ── LLAMADA A GOOGLE SHEETS (JSONP) ──
+// Devuelve una promesa. Deja el callback como función vacía al terminar para que
+// una respuesta tardía no truene, y agrega un parámetro para evitar caché.
+function sheetsCall(query, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const url = store.get('bm_sheets_url', SHEETS_URL);
+    const cb = 'sh_cb_' + Date.now() + '_' + Math.floor(Math.random() * 1e6);
+    const s = document.createElement('script');
+    let done = false;
+    const finish = (fn, v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(t);
+      window[cb] = function() {};
+      if (s.parentNode) s.parentNode.removeChild(s);
+      fn(v);
+    };
+    const t = setTimeout(() => finish(reject, new Error('timeout')), timeoutMs);
+    window[cb] = d => finish(resolve, d);
+    s.onerror = () => finish(reject, new Error('load'));
+    s.src = url + '?' + query + '&callback=' + cb + '&_=' + Date.now();
+    document.head.appendChild(s);
+  });
+}
+
+// "Despierta" el Apps Script al abrir la página: la primera llamada después de un
+// rato sin uso puede tardar varios segundos, sobre todo con datos móviles.
+document.addEventListener('DOMContentLoaded', () => {
+  sheetsCall('action=lookup&nombre=__ping__', 30000).catch(() => {});
+});
+
+const OPEN_IN_BROWSER_MSG = 'No pudimos conectar. Revisa tu señal e intenta de nuevo. Si abriste el link desde WhatsApp, prueba abrirlo en Safari o Chrome.';
+
+async function lookupGuest() {
   const query = document.getElementById('telefono').value.trim();
   if (!query || query.length < 2) return;
 
   document.getElementById('phoneSuggestions').style.display = 'none';
-  const url = store.get('bm_sheets_url', SHEETS_URL);
 
   // Search locally if cached
   if (allGuests.length > 0) {
-    const matches = allGuests.filter(g => g.nombre.toLowerCase().includes(query.toLowerCase()));
+    const matches = allGuests.filter(g => normName(g.nombre).includes(normName(query)));
     if (matches.length === 1) {
       showLookupResult(matches[0].nombre, matches[0]);
       return;
@@ -1912,24 +1952,25 @@ function lookupGuest() {
     }
   }
 
-  // Load from Sheets via JSONP
-  document.getElementById('nombreLabel').textContent = 'Buscando...';
+  // Load from Sheets via JSONP — hasta 3 intentos (la búsqueda no modifica nada)
+  const label = document.getElementById('nombreLabel');
+  label.textContent = 'Buscando...';
   document.getElementById('nombreDisplay').style.display = 'block';
 
-  const callbackName = 'lookup_cb_' + Date.now();
-  const script = document.createElement('script');
-  const lookupUrl = url + '?action=lookup&nombre=' + encodeURIComponent(query) + '&callback=' + callbackName;
+  let data = null;
+  for (let i = 0; i < 3 && !data; i++) {
+    if (i > 0) label.textContent = 'Seguimos buscando, dame unos segundos...';
+    try {
+      data = await sheetsCall('action=lookup&nombre=' + encodeURIComponent(query), i === 0 ? 15000 : 20000);
+    } catch (e) { /* reintenta */ }
+  }
 
-  const timeout = setTimeout(() => {
-    document.getElementById('nombreLabel').textContent = 'Error de conexión — intenta de nuevo';
-    delete window[callbackName];
-    if (script.parentNode) script.parentNode.removeChild(script);
-  }, 8000);
+  if (!data) {
+    label.textContent = OPEN_IN_BROWSER_MSG;
+    return;
+  }
 
-  window[callbackName] = function(data) {
-    clearTimeout(timeout);
-    delete window[callbackName];
-    if (script.parentNode) script.parentNode.removeChild(script);
+  {
     if (data && data.nombre) {
       showLookupResult(data.nombre, data);
     } else if (data && data.matches) {
@@ -1940,10 +1981,7 @@ function lookupGuest() {
       document.getElementById('nombreDisplay').style.display = 'none';
       alert('No encontramos ese nombre.\nIntenta con el nombre exacto con el que te registramos.');
     }
-  };
-
-  script.src = lookupUrl;
-  document.head.appendChild(script);
+  }
 }
 
 function showLookupResult(nombre, data) {
@@ -2082,24 +2120,29 @@ async function submitRSVP() {
     notas: '—'
   };
 
+  // Send to Google Sheets via JSONP (avoids CORS).
+  // Solo se muestra "confirmado" cuando Google responde que sí guardó.
+  // No se reintenta solo: si la primera sí llegó, un reintento duplicaría la fila y el correo.
+  const btn = document.getElementById('submitBtn');
+  const errBox = document.getElementById('submitError');
+  btn.disabled = true;
+  btn.querySelector('span').textContent = 'Enviando...';
+  errBox.style.display = 'none';
+  let res = null;
+  try {
+    res = await sheetsCall('action=save&data=' + encodeURIComponent(JSON.stringify(entry)), 30000);
+  } catch (e) { res = null; }
+  btn.disabled = false;
+  btn.querySelector('span').textContent = 'Confirmar asistencia';
+  if (!res || !res.ok) {
+    errBox.textContent = OPEN_IN_BROWSER_MSG + ' Tu respuesta todavía no se ha guardado.';
+    errBox.style.display = 'block';
+    return;
+  }
+
   // Save locally
   responses.push(entry);
   store.set('bm_responses', JSON.stringify(responses));
-
-  // Send to Google Sheets via JSONP (avoids CORS)
-  const url = store.get('bm_sheets_url', SHEETS_URL);
-  if (url) {
-    const callbackName = 'save_cb_' + Date.now();
-    const script = document.createElement('script');
-    const params = encodeURIComponent(JSON.stringify(entry));
-    script.src = url + '?action=save&data=' + params + '&callback=' + callbackName;
-    window[callbackName] = function(res) {
-      delete window[callbackName];
-      if (script.parentNode) script.parentNode.removeChild(script);
-      console.log('Sheets save:', res);
-    };
-    document.head.appendChild(script);
-  }
 
   document.getElementById('rsvpForm').style.display = 'none';
   const msg = document.getElementById('successMsg');
